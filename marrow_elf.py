@@ -207,5 +207,256 @@ def inspect_elf64(data: bytes, path: str) -> BinaryAuditReport:
         _e_flags,
         _e_ehsize,
         e_phentsize,
+        e_phnum,
+        e_shentsize,
+        e_shnum,
+        _e_shstrndx,
+    ) = struct.unpack_from(f"{endian}HHIQQQIHHHHHH", data, 16)
 
-# Core engine work in progress
+    arch = EM_NAMES.get(e_machine, f"machine({e_machine})")
+    btype = ET_NAMES.get(e_type, f"type({e_type})")
+
+    has_gnu_stack = False
+    stack_executable = False
+    has_relro = False
+    has_interp = False
+    dyn_offset = 0
+    dyn_size = 0
+
+    # Parse Program Headers (Elf64_Phdr: p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align)
+    if e_phoff and e_phentsize >= 56 and e_phnum > 0:
+        for i in range(e_phnum):
+            off = e_phoff + i * e_phentsize
+            if off + 56 > len(data):
+                break
+            p_type, p_flags, p_offset, _p_vaddr, _p_paddr, p_filesz, _p_memsz, _p_align = struct.unpack_from(
+                f"{endian}IIQQQQQQ", data, off
+            )
+            if p_type == PT_GNU_STACK:
+                has_gnu_stack = True
+                stack_executable = bool(p_flags & PF_X)
+            elif p_type == PT_GNU_RELRO:
+                has_relro = True
+            elif p_type == PT_INTERP:
+                has_interp = True
+            elif p_type == PT_DYNAMIC:
+                dyn_offset = p_offset
+                dyn_size = p_filesz
+
+    # Parse Dynamic entries (Elf64_Dyn: d_tag, d_val)
+    bind_now = False
+    df1_pie = False
+    rpath_offsets: List[int] = []
+    if dyn_offset and dyn_size >= 16 and dyn_offset + dyn_size <= len(data):
+        for off in range(dyn_offset, dyn_offset + dyn_size - 15, 16):
+            d_tag, d_val = struct.unpack_from(f"{endian}qQ", data, off)
+            if d_tag == DT_NULL:
+                break
+            if d_tag == DT_BIND_NOW:
+                bind_now = True
+            elif d_tag == DT_FLAGS and (d_val & DF_BIND_NOW):
+                bind_now = True
+            elif d_tag == DT_FLAGS_1:
+                if d_val & DF_1_NOW:
+                    bind_now = True
+                if d_val & DF_1_PIE:
+                    df1_pie = True
+            elif d_tag in (DT_RPATH, DT_RUNPATH):
+                rpath_offsets.append(d_val)
+
+    # Parse Section Headers for SHT_SYMTAB (stripped check)
+    has_symtab = False
+    if e_shoff and e_shentsize >= 64 and e_shnum > 0:
+        for i in range(e_shnum):
+            off = e_shoff + i * e_shentsize
+            if off + 64 > len(data):
+                break
+            _sh_name, sh_type = struct.unpack_from(f"{endian}II", data, off)
+            if sh_type == SHT_SYMTAB:
+                has_symtab = True
+
+    has_canary, fortified_syms = _scan_canary_and_fortify(data)
+    checks: List[MitigationCheck] = []
+    warnings: List[str] = []
+
+    # 1. PIE (25 pts)
+    is_pie = e_type == ET_DYN and (df1_pie or has_interp or not e_type == ET_EXEC)
+    if e_type == ET_DYN:
+        pie_detail = "Position-Independent Executable (ET_DYN" + (" + DF_1_PIE)" if df1_pie else ")")
+        checks.append(MitigationCheck("PIE / ASLR", "PASS", 25, 25, pie_detail))
+    else:
+        checks.append(
+            MitigationCheck(
+                "PIE / ASLR",
+                "FAIL",
+                25,
+                0,
+                f"Non-PIE fixed-address image ({btype}); vulnerable to static ROP gadget addressing.",
+                "Recompile with -fPIE -pie",
+            )
+        )
+
+    # 2. NX Stack (25 pts)
+    if has_gnu_stack and not stack_executable:
+        checks.append(MitigationCheck("NX Stack", "PASS", 25, 25, "PT_GNU_STACK marked non-executable (RW)."))
+    elif not has_gnu_stack:
+        checks.append(
+            MitigationCheck(
+                "NX Stack",
+                "PARTIAL",
+                25,
+                10,
+                "PT_GNU_STACK segment absent; kernel defaults may permit executable stack on legacy ABIs.",
+                "Link with -Wl,-z,noexecstack",
+            )
+        )
+    else:
+        checks.append(
+            MitigationCheck(
+                "NX Stack",
+                "FAIL",
+                25,
+                0,
+                "PT_GNU_STACK has PF_X set — stack memory is executable!",
+                "Link with -Wl,-z,noexecstack",
+            )
+        )
+
+    # 3. RELRO (20 pts)
+    if has_relro and bind_now:
+        checks.append(MitigationCheck("RELRO", "PASS", 20, 20, "Full RELRO (PT_GNU_RELRO + BIND_NOW/DF_1_NOW)."))
+    elif has_relro:
+        checks.append(
+            MitigationCheck(
+                "RELRO",
+                "PARTIAL",
+                20,
+                12,
+                "Partial RELRO (PT_GNU_RELRO present, but GOT remains writable via lazy binding).",
+                "Link with -Wl,-z,relro,-z,now",
+            )
+        )
+    else:
+        checks.append(
+            MitigationCheck(
+                "RELRO",
+                "FAIL",
+                20,
+                0,
+                "No RELRO segment; GOT/PLT entries remain writable for overwrite attacks.",
+                "Link with -Wl,-z,relro,-z,now",
+            )
+        )
+
+    # 4. Stack Canary (15 pts)
+    if has_canary:
+        checks.append(MitigationCheck("Stack Canary", "PASS", 15, 15, "Stack smash protector (__stack_chk_fail) detected."))
+    else:
+        checks.append(
+            MitigationCheck(
+                "Stack Canary",
+                "FAIL",
+                15,
+                0,
+                "No stack protector symbol detected.",
+                "Compile with -fstack-protector-strong",
+            )
+        )
+
+    # 5. FORTIFY_SOURCE (15 pts)
+    if fortified_syms:
+        sample = ", ".join(fortified_syms[:3])
+        checks.append(
+            MitigationCheck(
+                "FORTIFY_SOURCE",
+                "PASS",
+                15,
+                15,
+                f"Bounds-checked glibc wrappers present ({len(fortified_syms)} found: {sample}).",
+            )
+        )
+    else:
+        checks.append(
+            MitigationCheck(
+                "FORTIFY_SOURCE",
+                "FAIL",
+                15,
+                0,
+                "No *_chk fortified buffer/string wrappers found.",
+                "Compile with -O2 -D_FORTIFY_SOURCE=3",
+            )
+        )
+
+    # Informational checks
+    checks.append(
+        MitigationCheck(
+            "Symbol Table",
+            "INFO",
+            0,
+            0,
+            "Unstripped (.symtab present)" if has_symtab else "Stripped (no .symtab)",
+        )
+    )
+    if rpath_offsets:
+        warnings.append(f"DT_RPATH/DT_RUNPATH entries detected ({len(rpath_offsets)}) — verify no writable paths.")
+
+    total_weight = sum(c.weight for c in checks)
+    earned = sum(c.earned for c in checks)
+    score = round((earned / total_weight) * 100) if total_weight else 0
+    grade, posture = _score_to_grade(score)
+
+    return BinaryAuditReport(
+        path=path,
+        binary_format="ELF64",
+        architecture=arch,
+        binary_type=btype,
+        endianness=endian_label,
+        size_bytes=len(data),
+        sha256=hashlib.sha256(data).hexdigest(),
+        score=score,
+        grade=grade,
+        posture=posture,
+        checks=checks,
+        warnings=warnings,
+    )
+
+
+def inspect_macho64(data: bytes, path: str, slice_label: Optional[str] = None) -> BinaryAuditReport:
+    """Parse a 64-bit Mach-O binary and audit Apple platform mitigations."""
+    if len(data) < 32:
+        raise ValueError("Mach-O binary too short.")
+
+    magic = struct.unpack_from("<I", data, 0)[0]
+    if magic == MH_MAGIC_64:
+        endian, endian_label = "<", "little-endian"
+    elif magic == MH_CIGAM_64:
+        endian, endian_label = ">", "big-endian"
+    else:
+        raise ValueError(f"Unsupported Mach-O magic: 0x{magic:08x}")
+
+    _magic, cputype, _cpusubtype, filetype, ncmds, sizeofcmds, flags, _reserved = struct.unpack_from(
+        f"{endian}IIIIIIII", data, 0
+    )
+
+    arch = MACHO_CPU_NAMES.get(cputype, f"cpu(0x{cputype:x})")
+    btype = MACHO_FILETYPES.get(filetype, f"filetype({filetype})")
+
+    has_codesig = False
+    has_chained_fixups = False
+    has_encryption = False
+
+    offset = 32
+    end_cmds = min(len(data), 32 + sizeofcmds)
+    for _ in range(ncmds):
+        if offset + 8 > end_cmds:
+            break
+        cmd, cmdsize = struct.unpack_from(f"{endian}II", data, offset)
+        if cmdsize < 8:
+            break
+        if cmd == LC_CODE_SIGNATURE:
+            has_codesig = True
+        elif cmd == LC_DYLD_CHAINED_FIXUPS:
+            has_chained_fixups = True
+        elif cmd == LC_ENCRYPTION_INFO_64:
+
+# Extended engine checks pending
