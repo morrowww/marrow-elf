@@ -458,5 +458,215 @@ def inspect_macho64(data: bytes, path: str, slice_label: Optional[str] = None) -
         elif cmd == LC_DYLD_CHAINED_FIXUPS:
             has_chained_fixups = True
         elif cmd == LC_ENCRYPTION_INFO_64:
+            has_encryption = True
+        offset += cmdsize
 
-# Extended engine checks pending
+    has_canary, fortified_syms = _scan_canary_and_fortify(data)
+    checks: List[MitigationCheck] = []
+    warnings: List[str] = []
+
+    # 1. MH_PIE (25 pts)
+    if flags & MH_PIE:
+        checks.append(MitigationCheck("MH_PIE (ASLR)", "PASS", 25, 25, "MH_PIE flag set — full ASLR slide enabled."))
+    else:
+        checks.append(
+            MitigationCheck(
+                "MH_PIE (ASLR)",
+                "FAIL",
+                25,
+                0,
+                "MH_PIE flag missing — static base address.",
+                "Link with -Wl,-pie (default on modern clang)",
+            )
+        )
+
+    # 2. NX Stack (20 pts)
+    if not (flags & MH_ALLOW_STACK_EXECUTION):
+        checks.append(MitigationCheck("NX Stack", "PASS", 20, 20, "MH_ALLOW_STACK_EXECUTION is clear (non-executable stack)."))
+    else:
+        checks.append(
+            MitigationCheck(
+                "NX Stack",
+                "FAIL",
+                20,
+                0,
+                "MH_ALLOW_STACK_EXECUTION set — stack permits code execution!",
+                "Remove -Wl,-allow_stack_execute",
+            )
+        )
+
+    # 3. NX Heap (15 pts)
+    if flags & MH_NO_HEAP_EXECUTION:
+        checks.append(MitigationCheck("NX Heap", "PASS", 15, 15, "MH_NO_HEAP_EXECUTION set (non-executable heap)."))
+    else:
+        checks.append(
+            MitigationCheck(
+                "NX Heap",
+                "PARTIAL",
+                15,
+                6,
+                "MH_NO_HEAP_EXECUTION not explicitly set in Mach-O header.",
+                "Ensure default Apple Silicon W^X / hardened runtime entitlements",
+            )
+        )
+
+    # 4. Code Signature (20 pts)
+    if has_codesig:
+        checks.append(MitigationCheck("Code Signature", "PASS", 20, 20, "LC_CODE_SIGNATURE load command present."))
+    else:
+        checks.append(
+            MitigationCheck(
+                "Code Signature",
+                "FAIL",
+                20,
+                0,
+                "Unsigned Mach-O binary (no LC_CODE_SIGNATURE).",
+                "Sign binary with codesign --options runtime -s <identity>",
+            )
+        )
+
+    # 5. Stack Canary (10 pts)
+    if has_canary:
+        checks.append(MitigationCheck("Stack Canary", "PASS", 10, 10, "Stack smash protector (___stack_chk_fail) detected."))
+    else:
+        checks.append(
+            MitigationCheck(
+                "Stack Canary",
+                "FAIL",
+                10,
+                0,
+                "No stack canary symbol reference detected.",
+                "Compile with -fstack-protector-strong",
+            )
+        )
+
+    # 6. Two-Level Namespace / Modern Fixups (10 pts)
+    if (flags & MH_TWOLEVEL) or has_chained_fixups:
+        detail = "MH_TWOLEVEL" + (" + LC_DYLD_CHAINED_FIXUPS" if has_chained_fixups else "")
+        checks.append(MitigationCheck("Dyld Isolation", "PASS", 10, 10, f"Modern symbol binding ({detail})."))
+    else:
+        checks.append(
+            MitigationCheck(
+                "Dyld Isolation",
+                "PARTIAL",
+                10,
+                4,
+                "Flat namespace binding without chained fixups.",
+                "Avoid -flat_namespace linker flag",
+            )
+        )
+
+    if fortified_syms:
+        checks.append(MitigationCheck("FORTIFY_SOURCE", "INFO", 0, 0, f"{len(fortified_syms)} fortified *_chk symbols present."))
+    if has_encryption:
+        checks.append(MitigationCheck("FairPlay / Enc", "INFO", 0, 0, "LC_ENCRYPTION_INFO_64 present."))
+
+    total_weight = sum(c.weight for c in checks)
+    earned = sum(c.earned for c in checks)
+    score = round((earned / total_weight) * 100) if total_weight else 0
+    grade, posture = _score_to_grade(score)
+
+    fmt_name = f"Mach-O 64 ({slice_label})" if slice_label else "Mach-O 64"
+    return BinaryAuditReport(
+        path=path,
+        binary_format=fmt_name,
+        architecture=arch,
+        binary_type=btype,
+        endianness=endian_label,
+        size_bytes=len(data),
+        sha256=hashlib.sha256(data).hexdigest(),
+        score=score,
+        grade=grade,
+        posture=posture,
+        checks=checks,
+        warnings=warnings,
+    )
+
+
+def inspect_bytes(data: bytes, path: str = "<memory>") -> BinaryAuditReport:
+    """Auto-detect ELF64, Mach-O 64, or Universal/Fat Mach-O and audit it."""
+    if len(data) < 32:
+        raise ValueError("Input too small to be a valid ELF64 or Mach-O binary.")
+
+    if data[:4] == ELF_MAGIC:
+        return inspect_elf64(data, path)
+
+    be_magic = struct.unpack_from(">I", data, 0)[0]
+    le_magic = struct.unpack_from("<I", data, 0)[0]
+
+    if le_magic in (MH_MAGIC_64, MH_CIGAM_64):
+        return inspect_macho64(data, path)
+
+    if be_magic == FAT_MAGIC:
+        nfat_arch = struct.unpack_from(">I", data, 4)[0]
+        # Prefer arm64 or x86_64 slice
+        best_slice: Optional[Tuple[int, int, str]] = None
+        for i in range(min(nfat_arch, 16)):
+            off = 8 + i * 20
+            if off + 20 > len(data):
+                break
+            cputype, _sub, slice_off, slice_size, _align = struct.unpack_from(">IIIII", data, off)
+            if slice_off + slice_size <= len(data) and slice_size >= 32:
+                label = f"Fat slice {MACHO_CPU_NAMES.get(cputype, hex(cputype))}"
+                best_slice = (slice_off, slice_size, label)
+                if cputype in (0x0100000C, 0x01000007):
+                    break
+        if best_slice:
+            so, ss, lbl = best_slice
+            return inspect_macho64(data[so : so + ss], path, slice_label=lbl)
+        raise ValueError("Fat Mach-O container had no readable 64-bit slices.")
+
+    raise ValueError("Unrecognized binary format (expected ELF64 or Mach-O 64-bit).")
+
+
+def inspect_file(file_path: Path) -> BinaryAuditReport:
+    data = file_path.read_bytes()
+    return inspect_bytes(data, str(file_path))
+
+
+# ── Synthetic Lab Binary Builders (for --demo and unit tests) ───────────────
+
+def build_synthetic_elf64(
+    *,
+    pie: bool = True,
+    nx_stack: bool = True,
+    relro: str = "full",   # "none", "partial", "full"
+    canary: bool = True,
+    fortify: bool = True,
+) -> bytes:
+    """Construct a valid minimal ELF64 binary with exact mitigation headers."""
+    e_type = ET_DYN if pie else ET_EXEC
+    phdrs: List[Tuple[int, int, int, int, int, int, int, int]] = []
+
+    dyn_entries: List[Tuple[int, int]] = []
+    if relro == "full":
+        dyn_entries.append((DT_BIND_NOW, 0))
+        dyn_entries.append((DT_FLAGS_1, DF_1_NOW | (DF_1_PIE if pie else 0)))
+    elif pie:
+        dyn_entries.append((DT_FLAGS_1, DF_1_PIE))
+    dyn_entries.append((DT_NULL, 0))
+
+    dyn_blob = b"".join(struct.pack("<qQ", t, v) for t, v in dyn_entries)
+    payload_strings = b"\x00marrow-elf-synthetic\x00"
+    if canary:
+        payload_strings += b"__stack_chk_fail\x00"
+    if fortify:
+        payload_strings += b"__memcpy_chk\x00__snprintf_chk\x00"
+
+    ph_count = 2 + (1 if relro in ("partial", "full") else 0) + (1 if pie else 0)
+    ph_offset = 64
+    dyn_offset = ph_offset + ph_count * 56
+
+    # PT_GNU_STACK
+    stack_flags = (PF_R | PF_W) if nx_stack else (PF_R | PF_W | PF_X)
+    phdrs.append((PT_GNU_STACK, stack_flags, 0, 0, 0, 0, 0, 16))
+    # PT_DYNAMIC
+    phdrs.append((PT_DYNAMIC, PF_R | PF_W, dyn_offset, dyn_offset, dyn_offset, len(dyn_blob), len(dyn_blob), 8))
+    if relro in ("partial", "full"):
+        phdrs.append((PT_GNU_RELRO, PF_R, dyn_offset, dyn_offset, dyn_offset, len(dyn_blob), len(dyn_blob), 1))
+    if pie:
+        phdrs.append((PT_INTERP, PF_R, dyn_offset + len(dyn_blob), 0, 0, 8, 8, 1))
+
+    e_ident = ELF_MAGIC + bytes([ELFCLASS64, ELFDATA2LSB, 1, 0]) + b"\x00" * 8
+
+# CLI & HUD integration pending
