@@ -15,3 +15,18 @@
 
 ```bash
 # Run built-in synthetic ELF64 & Mach-O 64-bit lab fixtures
+python3 marrow_elf.py --demo
+
+# Audit any local Linux ELF64 or macOS Mach-O executable
+python3 marrow_elf.py /bin/ls
+
+# Emit JSON for CI/CD binary hardening gates
+python3 marrow_elf.py --demo --json
+
+# Run unit tests
+python3 -m unittest -v
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

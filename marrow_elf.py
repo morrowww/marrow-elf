@@ -668,5 +668,171 @@ def build_synthetic_elf64(
         phdrs.append((PT_INTERP, PF_R, dyn_offset + len(dyn_blob), 0, 0, 8, 8, 1))
 
     e_ident = ELF_MAGIC + bytes([ELFCLASS64, ELFDATA2LSB, 1, 0]) + b"\x00" * 8
+    ehdr = e_ident + struct.pack(
+        "<HHIQQQIHHHHHH",
+        e_type,
+        62,          # x86_64
+        1,           # EV_CURRENT
+        0x401000,    # e_entry
+        ph_offset,   # e_phoff
+        0,           # e_shoff
+        0,           # e_flags
+        64,          # e_ehsize
+        56,          # e_phentsize
+        len(phdrs),  # e_phnum
+        64,          # e_shentsize
+        0,           # e_shnum
+        0,           # e_shstrndx
+    )
+    phdr_bytes = b"".join(struct.pack("<IIQQQQQQ", *p) for p in phdrs)
+    return ehdr + phdr_bytes + dyn_blob + payload_strings
 
-# CLI & HUD integration pending
+
+def build_synthetic_macho64(
+    *,
+    pie: bool = True,
+    nx_stack: bool = True,
+    nx_heap: bool = True,
+    signed: bool = True,
+    canary: bool = True,
+    chained_fixups: bool = True,
+) -> bytes:
+    """Construct a valid minimal 64-bit Mach-O binary for auditing and testing."""
+    flags = MH_TWOLEVEL
+    if pie:
+        flags |= MH_PIE
+    if not nx_stack:
+        flags |= MH_ALLOW_STACK_EXECUTION
+    if nx_heap:
+        flags |= MH_NO_HEAP_EXECUTION
+
+    cmds: List[bytes] = []
+    if signed:
+        cmds.append(struct.pack("<IIII", LC_CODE_SIGNATURE, 16, 0, 0))
+    if chained_fixups:
+        cmds.append(struct.pack("<IIII", LC_DYLD_CHAINED_FIXUPS, 16, 0, 0))
+
+    cmd_blob = b"".join(cmds)
+    header = struct.pack(
+        "<IIIIIIII",
+        MH_MAGIC_64,
+        0x0100000C,  # arm64
+        0,
+        2,           # MH_EXECUTE
+        len(cmds),
+        len(cmd_blob),
+        flags,
+        0,
+    )
+    strings = b"\x00marrow-elf-macho-lab\x00"
+    if canary:
+        strings += b"___stack_chk_fail\x00"
+    return header + cmd_blob + strings
+
+
+# ── Burgundy / Matrix Terminal HUD Rendering ────────────────────────────────
+
+def _status_badge(status: str) -> str:
+    if status == "PASS":
+        return f"{GREEN}{BOLD}[ PASS ]{RST}"
+    if status == "PARTIAL":
+        return f"{AMBER}{BOLD}[ PART ]{RST}"
+    if status == "FAIL":
+        return f"{CRIMSON}{BOLD}[ FAIL ]{RST}"
+    return f"{MUTED}[ INFO ]{RST}"
+
+
+def render_report(report: BinaryAuditReport) -> str:
+    posture_color = GREEN if report.posture == "HARDENED" else AMBER if report.posture == "MODERATE" else CRIMSON
+    lines = [
+        f"{CRIMSON}{BOLD}┌─ MARROW-ELF // BINARY HARDENING AUDIT ────────────────────────────────────────┐{RST}",
+        f"{CRIMSON}│{RST} {WHITE}{BOLD}TARGET{RST}   : {WHITE}{report.path}{RST}",
+        f"{CRIMSON}│{RST} {WHITE}{BOLD}FORMAT{RST}   : {ROSE}{report.binary_format}{RST}  {MUTED}|{RST}  {WHITE}{report.architecture}{RST}  {MUTED}|{RST}  {WHITE}{report.binary_type}{RST}  {MUTED}({report.endianness}){RST}",
+        f"{CRIMSON}│{RST} {WHITE}{BOLD}SHA-256{RST}  : {MUTED}{report.sha256[:48]}…{RST}  {MUTED}({report.size_bytes:,} B){RST}",
+        f"{CRIMSON}│{RST} {WHITE}{BOLD}SCORE{RST}    : {posture_color}{BOLD}{report.score}/100  [{report.grade}]  {report.posture}{RST}",
+        f"{CRIMSON}├───────────────────────────────────────────────────────────────────────────────┤{RST}",
+    ]
+    for chk in report.checks:
+        pts = f"{chk.earned:>2}/{chk.weight:<2}" if chk.weight else "  -- "
+        lines.append(
+            f"{CRIMSON}│{RST} {_status_badge(chk.status)} {WHITE}{BOLD}{chk.name:<15}{RST} {MUTED}({pts}){RST} {WHITE}{chk.detail}{RST}"
+        )
+        if chk.remediation:
+            lines.append(f"{CRIMSON}│{RST}          {ROSE}↳ Remediation:{RST} {MUTED}{chk.remediation}{RST}")
+    for w in report.warnings:
+        lines.append(f"{CRIMSON}│{RST} {AMBER}{BOLD}[ WARN ]{RST} {WHITE}{w}{RST}")
+    lines.append(f"{CRIMSON}{BOLD}└───────────────────────────────────────────────────────────────────────────────┘{RST}")
+    return "\n".join(lines)
+
+
+def run_demo(as_json: bool = False) -> int:
+    fixtures = [
+        (
+            "lab://legacy-daemon.elf64 (unhardened)",
+            build_synthetic_elf64(pie=False, nx_stack=False, relro="none", canary=False, fortify=False),
+        ),
+        (
+            "lab://bastion-proxy.elf64 (fully hardened)",
+            build_synthetic_elf64(pie=True, nx_stack=True, relro="full", canary=True, fortify=True),
+        ),
+        (
+            "lab://obsidian-agent.macho64 (Apple Silicon hardened)",
+            build_synthetic_macho64(pie=True, nx_stack=True, nx_heap=True, signed=True, canary=True),
+        ),
+    ]
+    reports = [inspect_bytes(blob, name) for name, blob in fixtures]
+    if as_json:
+        print(json.dumps([r.to_dict() for r in reports], indent=2))
+    else:
+        print(f"\n{CRIMSON}{BOLD}MARROW-ELF v{VERSION}{RST} {MUTED}// Code & Binary Inspection Engine (Synthetic Lab Suite){RST}\n")
+        for rep in reports:
+            print(render_report(rep))
+            print()
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="marrow-elf",
+        description="Zero-dependency ELF64 & Mach-O 64-bit binary exploit-mitigation auditor.",
+    )
+    parser.add_argument("--demo", action="store_true", help="Run built-in synthetic ELF64 & Mach-O hardening lab.")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON output.")
+    parser.add_argument("paths", nargs="*", help="One or more ELF64 / Mach-O binary files or directories to audit.")
+    parser.add_argument("-r", "--recursive", action="store_true", help="Recursively scan directories for binaries.")
+    args = parser.parse_args(argv)
+
+    if args.demo or not args.paths:
+        return run_demo(as_json=args.json)
+
+    targets: List[Path] = []
+    for raw in args.paths:
+        p = Path(raw)
+        if p.is_file():
+            targets.append(p)
+        elif p.is_dir():
+            iterator = p.rglob("*") if args.recursive else p.glob("*")
+            for candidate in iterator:
+                if candidate.is_file() and not candidate.is_symlink():
+                    targets.append(candidate)
+
+    reports: List[BinaryAuditReport] = []
+    for target in targets:
+        try:
+            reports.append(inspect_file(target))
+        except (ValueError, OSError):
+            if len(targets) == 1:
+                print(f"error: unable to parse {target} as ELF64 or Mach-O 64-bit", file=sys.stderr)
+                return 2
+
+    if args.json:
+        print(json.dumps([r.to_dict() for r in reports], indent=2))
+    else:
+        for rep in reports:
+            print(render_report(rep))
+            print()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
