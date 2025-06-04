@@ -1,14 +1,17 @@
 # Changelog
 
+## [1.2.0] - 2025-06-03
+- Added `LC_DYLD_CHAINED_FIXUPS` detection for modern macOS binaries.
+- Added `--json` structured report export for automated CI hardening gates.
+
 ## [1.0.0] - 2023-09-17
-- Added 64-bit Mach-O and Universal/Fat slice extraction (`MH_PIE`, `NX Stack`, `NX Heap`, `LC_CODE_SIGNATURE`).
-- Added full synthetic ELF64 & Mach-O test binary generator and unit tests.
+- Added Mach-O 64-bit & Fat Mach-O support and comprehensive unit test suite.
 
 ## [0.8.0] - 2022-11-05
-- Added `__stack_chk_fail` stack canary and glibc `FORTIFY_SOURCE` wrapper detection.
+- Added stack canary and `FORTIFY_SOURCE` detection.
 
 ## [0.4.0] - 2022-02-11
-- Added ELF64 `PIE`, `PT_GNU_STACK` NX, and `PT_GNU_RELRO` + `BIND_NOW` checks.
+- Added `PIE`, `NX`, and Partial/Full `RELRO` mitigation checks.
 
 ## [0.1.0] - 2021-06-20
-- Initial zero-dependency ELF64 `struct` parser.
+- Initial ELF64 binary header parser.
