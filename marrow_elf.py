@@ -27,7 +27,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-VERSION = "1.0.0"
+VERSION = "1.4.0"
 
 # ANSI palette — obsidian / crimson / bone-white Matrix HUD
 RST = "\033[0m"
