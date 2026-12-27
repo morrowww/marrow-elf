@@ -27,6 +27,17 @@ python3 marrow_elf.py --demo --json
 python3 -m unittest -v
 ```
 
+## Version History
+
+| Version | Date | Highlights & Feature Additions |
+| :--- | :--- | :--- |
+| **`v1.4.0`** | `2026-04` | Verified Apple Silicon Fat Mach-O slice auditing on live macOS binaries and updated GCC/Clang hardening remediation flags. |
+| **`v1.2.0`** | `2025-06` | Added `LC_DYLD_CHAINED_FIXUPS` detection and structured `--json` posture grading for CI/CD binary security gates. |
+| **`v1.0.0`** | `2023-09` | First stable release: Mach-O 64-bit & Universal/Fat support (`MH_PIE`, `NX Stack`, `NX Heap`, `LC_CODE_SIGNATURE`) and synthetic lab suite. |
+| **`v0.8.0`** | `2022-11` | Added `__stack_chk_fail` stack canary detection, glibc `FORTIFY_SOURCE` (`*_chk`) scanning, and `RPATH`/`RUNPATH` linting. |
+| **`v0.4.0`** | `2022-02` | Implemented ELF64 `PIE` (`ET_DYN`/`DF_1_PIE`), `PT_GNU_STACK` NX, and Partial/Full `RELRO` (`BIND_NOW`) verification. |
+| **`v0.1.0`** | `2021-06` | Initial zero-dependency ELF64 header and program header table `struct` parser. |
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
